@@ -1,0 +1,30 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>{{NAME}}</title>
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <main class="shell">
+    <header>
+      <p class="eyebrow">Hackathon build</p>
+      <h1>{{NAME}}</h1>
+      <p class="lede">One screen. One story. Make the demo moment obvious.</p>
+    </header>
+
+    <section class="card" id="demo">
+      <h2>Demo surface</h2>
+      <p>Replace this card with the single flow that proves your idea.</p>
+      <button id="ping" type="button">Call the API</button>
+      <pre id="out" aria-live="polite">idle</pre>
+    </section>
+
+    <footer>
+      <span id="status">checking API…</span>
+    </footer>
+  </main>
+  <script type="module" src="/app.js"></script>
+</body>
+</html>

@@ -1,0 +1,694 @@
+#!/usr/bin/env bash
+# hack — portable multi-agent hackathon framework.
+set -euo pipefail
+
+SELF="$(readlink -f "${BASH_SOURCE[0]}")"
+HACK_HOME="${HACK_HOME:-$(cd "$(dirname "$SELF")/.." && pwd)}"
+export HACK_HOME
+
+# shellcheck source=/dev/null
+source "$HACK_HOME/lib/common.sh"
+source "$HACK_HOME/lib/herdr.sh"
+source "$HACK_HOME/lib/backend.sh"
+source "$HACK_HOME/lib/scaffold.sh"
+source "$HACK_HOME/lib/team.sh"
+source "$HACK_HOME/lib/orchestrator.sh"
+
+export HACK_DRY_RUN="${HACK_DRY_RUN:-0}"
+
+usage() {
+  cat <<'EOF'
+hack — rough idea in, working hackathon demo out.
+
+USAGE
+  hack start "<idea>" [flags]        Create a project and launch the agent team
+  hack new <name> [flags]            Create an empty project (no idea yet)
+  hack init [flags]                  Add hackstack to the current repository
+
+WATCH & DRIVE
+  hack status                        Team state, phase, time left, board count
+  hack checkpoint                    Status + recent journal
+  hack next                          Run one orchestrated cycle
+  hack auto [--detached]             Run cycles until demo-ready, blocked, or deadline
+  hack stop                          Ask autopilot to stop after the current cycle
+  hack ask <role|all> "<msg>" [--wait]   Message an agent
+  hack read <role> [--lines N]       Read an agent's recent output
+  hack note "<msg>"                  Append to docs/JOURNAL.md
+  hack board | plan | stack | pitch | demo   Show TASKS / PLAN / STACK / pitch Q&A / DEMO
+  hack task add "<title>" [--owner R] [--now] | claim <id> <role> | done <id> | list | lint
+  hack commit -m "<msg>" <paths…>      Locked, path-scoped git commit (safe for parallel agents)
+  hack report                        Write docs/REPORT.md
+  hack role <role>                   Print a role brief (paste into any agent)
+  hack run                           Start the dev server
+  hack focus                         Focus the herdr workspace (herdr backend)
+  hack down [--yes]                  Close the herdr workspace / stop CLI agents
+  hack list                          List hackstack projects in ~/Projects
+  hack doctor                        Check installed tools and agents
+
+FLAGS (new / start / init)
+  --type web|api|ai|cli|blank        Starter template (start: auto-detected)
+  --team solo|duo|squad|full         solo: pilot · duo: lead+builder
+                                     squad: lead+builder+specialist+qa
+                                     full: squad + critic + pitch coach
+  --backend auto|herdr|cli           auto: herdr if inside herdr, else headless CLI
+  --kind auto|claude|codex|opencode|gemini   Agent to run
+  --timebox <hours>                  Default 36
+  --name <name>                      Project name (start)
+  --dir <path>                       Exact project directory (default ~/Projects/<slug>)
+  --idea "<text>"                    Attach an idea to new/init
+  --no-agents                        Scaffold only; start the team later
+  --no-cycle                         start: set up the team but do not run cycle 1
+  --auto                             start: keep running cycles after cycle 1
+  --detach                           start --auto / auto: run in the background
+  --dry-run                          Print herdr actions without executing them
+
+EXAMPLES
+  hack start "an app that turns lecture notes into quizzes" --timebox 24
+  hack start "cli tool that diffs two folders" --backend cli --kind claude --auto
+  hack ask lead "cut everything except the live demo"
+  HACK_CYCLE_INTERVAL=30 HACK_MAX_CYCLES=40 hack auto
+
+CONFIG (env)
+  HACK_CYCLE_INTERVAL   Seconds between autopilot cycles (default 20)
+  HACK_MAX_CYCLES       Max autopilot cycles (default 60)
+  HACK_LEAD_TIMEOUT     ms to wait for the lead per cycle (default 900000)
+  HACK_ACTION_TIMEOUT   ms to wait for each action (default 1800000)
+  HACK_ROLE_TIMEOUT     seconds per headless CLI run (default 1800)
+  HACK_CLAUDE_ARGS / HACK_CODEX_ARGS / HACK_OPENCODE_ARGS / HACK_GEMINI_ARGS
+                        Extra CLI flags appended to that agent's command
+EOF
+}
+
+validate_type() {
+  case "$1" in
+    web|api|ai|cli|blank) ;;
+    mobile) ;;
+    *) die "Unknown type '$1' (use web, api, ai, cli, or blank)." ;;
+  esac
+}
+
+validate_team() {
+  case "$1" in
+    solo|duo|squad|full) ;;
+    *) die "Unknown team profile '$1' (use solo, duo, squad, or full)." ;;
+  esac
+}
+
+validate_kind() {
+  case "$1" in
+    auto|claude|codex|opencode|gemini) ;;
+    *) die "Unknown agent kind '$1' (use auto, claude, codex, opencode, or gemini)." ;;
+  esac
+}
+
+validate_hours() {
+  [[ "$1" =~ ^[0-9]+$ ]] && (( $1 > 0 && $1 <= 168 )) || die "--timebox must be whole hours between 1 and 168."
+}
+
+state_colored() {
+  case "$1" in
+    working) printf '%s%s%s' "$C_BLUE" "$1" "$C_RESET" ;;
+    idle|done) printf '%s%s%s' "$C_GREEN" "$1" "$C_RESET" ;;
+    blocked) printf '%s%s%s' "$C_RED" "$1" "$C_RESET" ;;
+    error) printf '%s%s%s' "$C_RED" "$1" "$C_RESET" ;;
+    *) printf '%s%s%s' "$C_DIM" "$1" "$C_RESET" ;;
+  esac
+}
+
+# Agents (headless or pane) must not drive orchestration commands recursively.
+refuse_if_agent() {
+  if [[ -n "${HACK_ROLE:-}" ]]; then
+    die "'hack $1' is not available inside an agent session (HACK_ROLE=$HACK_ROLE). Do the work directly instead."
+  fi
+}
+
+# ---------------------------------------------------------------------------
+# new / init / start
+# ---------------------------------------------------------------------------
+
+finish_setup_hint() {
+  local dir="$1"
+  log ""
+  info "Next steps"
+  log "  cd $dir"
+  log "  hack team              # start the team in herdr or headless CLI mode"
+  log "  hack next              # run one orchestrated cycle"
+  log "  hack auto --detached   # keep the loop running in the background"
+  log "  hack status            # watch progress"
+}
+
+cmd_new() {
+  local name="" type="web" team="squad" kind="auto" hours="36" dir="" idea=""
+  local no_agents=0 backend_req="auto" dry="$HACK_DRY_RUN"
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --type) type="${2:?--type needs a value}"; shift 2 ;;
+      --team) team="${2:?--team needs a value}"; shift 2 ;;
+      --kind|--agent) kind="${2:?--kind needs a value}"; shift 2 ;;
+      --timebox|--hours) hours="${2:?--timebox needs a value}"; shift 2 ;;
+      --dir) dir="${2:?--dir needs a value}"; shift 2 ;;
+      --idea) idea="${2:?--idea needs a value}"; shift 2 ;;
+      --backend) backend_req="${2:?--backend needs a value}"; shift 2 ;;
+      --no-agents) no_agents=1; shift ;;
+      --dry-run) dry=1; shift ;;
+      -h|--help) usage; exit 0 ;;
+      -*) die "Unknown option: $1" ;;
+      *) name="$1"; shift ;;
+    esac
+  done
+  [[ -z "$name" ]] && die "Usage: hack new <name> [flags]"
+  validate_type "$type"; [[ "$type" == "mobile" ]] && type="web"
+  validate_team "$team"; validate_kind "$kind"; validate_hours "$hours"
+
+  BACKEND="$(resolve_backend "$backend_req")"
+  KIND="$(resolve_agent_kind "$kind")"
+  [[ -z "$dir" ]] && dir="$HOME/Projects/$(slugify "$name")"
+  [[ "$dry" == "1" ]] && export HACK_DRY_RUN=1
+
+  mkdir -p "$(dirname "$dir")"
+  scaffold_project "$dir" "$name" "$type" "$team" "$KIND" "$hours" "$idea"
+  export HACK_PROJECT="$dir"
+
+  if (( no_agents == 1 )); then
+    info "Scaffolded only (--no-agents). Start the team later with: hack team"
+  else
+    backend_up
+  fi
+  finish_setup_hint "$dir"
+}
+
+cmd_init() {
+  local name="" type="web" type_given=0 team="squad" kind="auto" hours="36" idea=""
+  local no_agents=0 backend_req="auto" dry="$HACK_DRY_RUN"
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --name) name="${2:?}"; shift 2 ;;
+      --type) type="${2:?}"; type_given=1; shift 2 ;;
+      --team) team="${2:?}"; shift 2 ;;
+      --kind|--agent) kind="${2:?}"; shift 2 ;;
+      --timebox|--hours) hours="${2:?}"; shift 2 ;;
+      --idea) idea="${2:?}"; shift 2 ;;
+      --backend) backend_req="${2:?}"; shift 2 ;;
+      --no-agents) no_agents=1; shift ;;
+      --dry-run) dry=1; shift ;;
+      -h|--help) usage; exit 0 ;;
+      -*) die "Unknown option: $1" ;;
+      *) die "Unexpected argument: $1" ;;
+    esac
+  done
+  [[ -f "$PWD/.hack/config.json" ]] && die "This directory is already a hackstack project."
+  validate_type "$type"; [[ "$type" == "mobile" ]] && type="web"
+  validate_team "$team"; validate_kind "$kind"; validate_hours "$hours"
+  [[ -z "$name" ]] && name="$(basename "$PWD")"
+
+  BACKEND="$(resolve_backend "$backend_req")"
+  KIND="$(resolve_agent_kind "$kind")"
+  [[ "$dry" == "1" ]] && export HACK_DRY_RUN=1
+
+  scaffold_project "$PWD" "$name" "$type" "$team" "$KIND" "$hours" "$idea" 1 "$type_given"
+  export HACK_PROJECT="$PWD"
+  if (( no_agents == 1 )); then
+    info "Scaffolded only (--no-agents). Start the team later with: hack team"
+  else
+    backend_up
+  fi
+}
+
+cmd_start() {
+  local name="" type="auto" team="squad" kind="auto" hours="36" dir="" idea=""
+  local no_agents=0 backend_req="auto" dry="$HACK_DRY_RUN" no_cycle=0 auto=0 detach=0
+  local words=()
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --name) name="${2:?}"; shift 2 ;;
+      --type) type="${2:?}"; shift 2 ;;
+      --team) team="${2:?}"; shift 2 ;;
+      --kind|--agent) kind="${2:?}"; shift 2 ;;
+      --timebox|--hours) hours="${2:?}"; shift 2 ;;
+      --dir) dir="${2:?}"; shift 2 ;;
+      --backend) backend_req="${2:?}"; shift 2 ;;
+      --no-agents) no_agents=1; shift ;;
+      --no-cycle) no_cycle=1; shift ;;
+      --auto) auto=1; shift ;;
+      --detach) detach=1; shift ;;
+      --dry-run) dry=1; shift ;;
+      -h|--help) usage; exit 0 ;;
+      -*) die "Unknown option: $1" ;;
+      *) words+=("$1"); shift ;;
+    esac
+  done
+  idea="${words[*]:-}"
+  [[ -z "$idea" ]] && die "Usage: hack start \"<your rough idea>\" [flags]"
+  validate_team "$team"; validate_kind "$kind"; validate_hours "$hours"
+  [[ "$type" == "auto" ]] && type="$(detect_type "$idea")"
+  validate_type "$type"; [[ "$type" == "mobile" ]] && type="web"
+  [[ -z "$name" ]] && name="$(idea_name "$idea")"
+
+  BACKEND="$(resolve_backend "$backend_req")"
+  KIND="$(resolve_agent_kind "$kind")"
+  [[ -z "$dir" ]] && dir="$HOME/Projects/$(slugify "$name")"
+  [[ "$dry" == "1" ]] && export HACK_DRY_RUN=1
+
+  mkdir -p "$(dirname "$dir")"
+  scaffold_project "$dir" "$name" "$type" "$team" "$KIND" "$hours" "$idea"
+  export HACK_PROJECT="$dir"
+
+  if (( no_agents == 1 )); then
+    info "Scaffolded only (--no-agents). Start the team later: cd $dir && hack team"
+    return 0
+  fi
+
+  backend_up
+
+  if (( no_cycle == 1 )); then
+    finish_setup_hint "$dir"
+    return 0
+  fi
+
+  if (( detach == 1 )); then
+    rm -f "$dir/.hack/STOP"
+    ( cd "$dir" && nohup env HACK_PROJECT="$dir" HACK_CYCLE_INTERVAL="${HACK_CYCLE_INTERVAL:-20}" HACK_MAX_CYCLES="${HACK_MAX_CYCLES:-60}" \
+        "$SELF" auto >"$dir/.hack/auto.log" 2>&1 & printf '%s' "$!" >"$dir/.hack/auto.pid" )
+    local pid; pid="$(cat "$dir/.hack/auto.pid" 2>/dev/null || printf '?')"
+    ok "Autopilot running in the background (pid $pid)."
+    log "  log:     $dir/.hack/auto.log"
+    log "  status:  hack status"
+    log "  stop:    hack stop"
+    return 0
+  fi
+
+  local rc=0
+  set +e
+  run_cycle
+  rc=$?
+  set -e
+  if (( rc == 2 )); then
+    warn "A teammate is blocked on a prompt. Open the pane, answer it, then run 'hack auto'."
+    exit 2
+  fi
+  if (( auto == 1 )); then
+    auto_loop
+  else
+    log ""
+    info "Cycle 1 done. Keep it going with:"
+    log "  hack auto --detached   # background loop until demo-ready"
+    log "  hack next              # or run cycles one at a time"
+    log "  hack status            # see where everyone is"
+  fi
+}
+
+# ---------------------------------------------------------------------------
+# team / status / control
+# ---------------------------------------------------------------------------
+
+cmd_team() {
+  local kind="" backend_req="" dry="$HACK_DRY_RUN" start=0
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --kind|--agent) kind="${2:?}"; shift 2 ;;
+      --backend) backend_req="${2:?}"; shift 2 ;;
+      --dry-run) dry=1; shift ;;
+      --start) start=1; shift ;;
+      -h|--help) usage; exit 0 ;;
+      *) die "Unknown option: $1" ;;
+    esac
+  done
+  load_config
+  [[ "$dry" == "1" ]] && export HACK_DRY_RUN=1
+  [[ -n "$kind" ]] && { validate_kind "$kind"; [[ "$kind" == "auto" ]] && kind="$(resolve_agent_kind auto)"; save_config --arg k "$kind" '.kind=$k'; load_config; }
+  if [[ -n "$backend_req" ]]; then
+    [[ "$backend_req" == "auto" ]] && backend_req="$(resolve_backend auto)"
+    save_config --arg b "$backend_req" '.backend=$b'; load_config
+  fi
+  backend_up
+  if (( start == 1 )); then
+    local rc=0; set +e; run_cycle; rc=$?; set -e; return "$rc"
+  fi
+}
+
+cmd_status() {
+  load_config
+  local phase; phase="$(phase_name)"
+  info "$NAME  ·  $TYPE / $TEAM  ·  backend: $(backend_kind) / $KIND"
+  log "  phase:    $phase — $(phase_goal "$phase")"
+  log "  time:     $(time_left_line)   (deadline $DEADLINE UTC)"
+  log "  cycles:   $(orch_get '.cycles') · status: $(orch_get '.status')"
+  local sr; sr="$(orch_get '.stop_reason')"
+  [[ -n "$sr" ]] && log "  reason:   $sr"
+  if ! is_herdr_backend; then log "  mode:     $(agent_mode_label)"; fi
+  if is_herdr_backend && [[ -n "$WORKSPACE_ID" ]]; then
+    log "  herdr:    workspace $WORKSPACE_ID"
+  fi
+  log ""
+  local roles=() role
+  mapfile -t roles < <(jq -r '.roles[]?' "$CONFIG" 2>/dev/null || true)
+  if (( ${#roles[@]} == 0 )); then
+    warn "No team started yet. Run 'hack team'."
+  else
+    printf '  %-10s %-26s %-8s %s\n' "ROLE" "AGENT" "STATE" "TITLE"
+    for role in "${roles[@]}"; do
+      local label state title=""
+      label="$(role_label "$role")"
+      state="$(role_state "$role")"
+      if is_herdr_backend; then
+        local nm; nm="$(jq -r --arg r "$role" '.agents[$r].name // empty' "$CONFIG")"
+        [[ -n "$nm" ]] && title="$(agent_title "$nm" | cut -c1-44)"
+      fi
+      printf '  %-10s %-26s ' "$role" "$label"
+      state_colored "$state"
+      printf ' %s\n' "$title"
+    done
+  fi
+  log ""
+  log "  board:    $(python3 "$HACK_HOME/lib/board.py" "$PROJECT/docs/TASKS.md" count 2>/dev/null || printf '?')"
+  log "  journal:  $(tail -n 1 "$PROJECT/docs/JOURNAL.md" 2>/dev/null | sed 's/^### //')"
+  log ""
+  log "  ${C_DIM}hack next · hack auto · hack ask <role> \"...\" · hack read <role> · hack checkpoint${C_RESET}"
+}
+
+cmd_board() { load_config; cat "$PROJECT/docs/TASKS.md"; }
+
+cmd_plan() {
+  load_config
+  log "$(time_left_line)  ·  phase: $(phase_name)"
+  log ""
+  cat "$PROJECT/docs/PLAN.md"
+}
+
+cmd_demo() { load_config; cat "$PROJECT/docs/DEMO.md"; }
+
+cmd_stack() {
+  load_config
+  if [[ -f "$PROJECT/docs/STACK.md" ]]; then
+    cat "$PROJECT/docs/STACK.md"
+  else
+    warn "docs/STACK.md does not exist yet. Recorded decisions so far:"
+    cat "$PROJECT/docs/DECISIONS.md"
+  fi
+}
+
+cmd_pitch() {
+  load_config
+  log "━━━ Pitch script (docs/DEMO.md) ━━━"
+  cat "$PROJECT/docs/DEMO.md"
+  log ""
+  if [[ -f "$PROJECT/docs/PITCH_QA.md" ]]; then
+    log "━━━ Judge Q&A (docs/PITCH_QA.md) ━━━"
+    cat "$PROJECT/docs/PITCH_QA.md"
+  else
+    warn "docs/PITCH_QA.md does not exist yet. Ask the pitch/critic/lead agent to draft it."
+  fi
+}
+
+cmd_task() {
+  load_config
+  local sub="${1:-list}"; [[ $# -gt 0 ]] && shift
+  case "$sub" in
+    add|claim|done|list|count|lint) python3 "$HACK_HOME/lib/board.py" "$PROJECT/docs/TASKS.md" "$sub" "$@" ;;
+    *) die "Usage: hack task add|claim|done|list ..." ;;
+  esac
+}
+
+cmd_ask() {
+  load_config
+  local wait=0 role="" words=()
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --wait) wait=1; shift ;;
+      -h|--help) die "Usage: hack ask <role|all> \"message\" [--wait]" ;;
+      *)
+        if [[ -z "$role" ]]; then role="$1"; else words+=("$1"); fi
+        shift ;;
+    esac
+  done
+  local msg="${words[*]:-}"
+  [[ -z "$role" || -z "$msg" ]] && die "Usage: hack ask <role|all> \"message\" [--wait]"
+  if [[ "$role" == "all" || "$role" == "everyone" ]]; then
+    local r
+    while IFS= read -r r; do
+      [[ -z "$r" ]] && continue
+      info "── $r ──"
+      role_ask "$r" "$msg" "$wait" || warn "$r failed"
+    done < <(jq -r '.roles[]?' "$CONFIG")
+  else
+    role_ask "$role" "$msg" "$wait"
+  fi
+}
+
+cmd_read() {
+  load_config
+  local role="${1:-}" lines=80
+  [[ -z "$role" ]] && die "Usage: hack read <role> [--lines N]"
+  shift || true
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --lines) lines="${2:?}"; shift 2 ;;
+      *) die "Unknown option: $1" ;;
+    esac
+  done
+  role_read "$role" "$lines"
+}
+
+cmd_note() {
+  load_config
+  local msg="$*"
+  [[ -z "$msg" ]] && die "Usage: hack note \"message\""
+  {
+    printf '\n### %s · %s\n\n' "$(date -u +%Y-%m-%dT%H:%MZ)" "${HACK_ROLE:-human}"
+    printf '%s\n' "$msg" | sed 's/^/- /'
+  } >>"$PROJECT/docs/JOURNAL.md"
+  ok "Noted in docs/JOURNAL.md"
+}
+
+cmd_run() {
+  load_config
+  [[ -z "$DEV_COMMAND" ]] && die "No dev command configured for this project type."
+  if is_herdr_backend && in_herdr && [[ -n "$RUN_PANE" ]]; then
+    hcmd pane run "$RUN_PANE" "$DEV_COMMAND" >/dev/null
+    ok "Started in the herdr run pane ($RUN_PANE): $DEV_COMMAND"
+  else
+    info "Running: $DEV_COMMAND  (Ctrl+C to stop)"
+    cd "$PROJECT" && eval "$DEV_COMMAND"
+  fi
+}
+
+cmd_focus() {
+  load_config
+  is_herdr_backend || die "'hack focus' only applies to the herdr backend."
+  require_herdr
+  [[ -z "$WORKSPACE_ID" ]] && die "No workspace recorded. Run 'hack team' first."
+  hcmd workspace focus "$WORKSPACE_ID" >/dev/null
+  ok "Focused workspace $WORKSPACE_ID"
+}
+
+cmd_down() {
+  local yes=0
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --yes|-y) yes=1; shift ;;
+      *) die "Unknown option: $1" ;;
+    esac
+  done
+  load_config
+  if is_herdr_backend; then
+    require_herdr
+    [[ -z "$WORKSPACE_ID" ]] && die "No workspace recorded."
+    if (( yes == 0 )); then
+      local ans=""
+      read -r -p "Close herdr workspace $WORKSPACE_ID? [y/N] " ans || true
+      [[ "$ans" == "y" || "$ans" == "Y" ]] || { log "Cancelled."; return 0; }
+    fi
+  fi
+  backend_down
+}
+
+cmd_commit() {
+  load_config
+  local msg=""
+  local -a paths=()
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      -m|--message) msg="${2:?}"; shift 2 ;;
+      --) shift; while [[ $# -gt 0 ]]; do paths+=("$1"); shift; done ;;
+      -*) die "Usage: hack commit -m \"message\" <paths...>" ;;
+      *) paths+=("$1"); shift ;;
+    esac
+  done
+  [[ -z "$msg" || ${#paths[@]} -eq 0 ]] && die "Usage: hack commit -m \"message\" <paths...>"
+  local lockfile="$PROJECT/.git/hack-commit.lock"
+  if have flock; then
+    (
+      flock 9
+      cd "$PROJECT" && git add -- "${paths[@]}" && { git commit -q -m "$msg" -- "${paths[@]}" || { git diff --cached --quiet; }; }
+    ) 9>"$lockfile"
+  else
+    ( cd "$PROJECT" && git add -- "${paths[@]}" && git commit -q -m "$msg" -- "${paths[@]}" )
+  fi
+  ok "Committed: $msg"
+}
+
+cmd_report() { load_config; write_report; }
+
+cmd_checkpoint() { checkpoint; }
+
+cmd_role() {
+  local role="${1:-}"
+  [[ -z "$role" ]] && die "Usage: hack role <lead|builder|frontend|ai|qa|critic|pitch|pilot>"
+  local f="$HACK_HOME/roles/$role.md"
+  [[ -f "$f" ]] || die "No role brief '$role'. Available: $(ls "$HACK_HOME/roles" | sed 's/\.md$//' | tr '\n' ' ')"
+  cat "$f"
+}
+
+cmd_next() {
+  load_config
+  if [[ "$(jq -r '.roles | length' "$CONFIG" 2>/dev/null || echo 0)" == "0" ]]; then
+    die "Team not started. Run 'hack team' first."
+  fi
+  local rc=0
+  set +e
+  run_cycle
+  rc=$?
+  set -e
+  if (( rc == 2 )); then
+    warn "Blocked on a human prompt. Answer it, then run 'hack next' or 'hack auto'."
+  fi
+  return "$rc"
+}
+
+cmd_auto() {
+  local interval="${HACK_CYCLE_INTERVAL:-20}" max="${HACK_MAX_CYCLES:-60}" detach=0
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --interval) interval="${2:?}"; shift 2 ;;
+      --max-cycles) max="${2:?}"; shift 2 ;;
+      --detached|--detach|-d) detach=1; shift ;;
+      -h|--help) usage; exit 0 ;;
+      *) die "Unknown option: $1" ;;
+    esac
+  done
+  load_config
+  [[ "$(jq -r '.roles | length' "$CONFIG" 2>/dev/null || echo 0)" == "0" ]] && die "Team not started. Run 'hack team' first."
+  if (( detach == 1 )); then
+    rm -f "$PROJECT/.hack/STOP"
+    ( cd "$PROJECT" && nohup env HACK_PROJECT="$PROJECT" HACK_CYCLE_INTERVAL="$interval" HACK_MAX_CYCLES="$max" \
+        "$SELF" auto >"$PROJECT/.hack/auto.log" 2>&1 & printf '%s' "$!" >"$PROJECT/.hack/auto.pid" )
+    local pid; pid="$(cat "$PROJECT/.hack/auto.pid" 2>/dev/null || printf '?')"
+    ok "Autopilot running in the background (pid $pid)."
+    log "  log:    $PROJECT/.hack/auto.log"
+    log "  stop:   hack stop"
+    return 0
+  fi
+  rm -f "$PROJECT/.hack/STOP"
+  HACK_CYCLE_INTERVAL="$interval" HACK_MAX_CYCLES="$max" auto_loop
+}
+
+cmd_stop() {
+  load_config
+  touch "$PROJECT/.hack/STOP"
+  ok "Stop requested. Autopilot will exit after the current step."
+}
+
+cmd_list() {
+  local cfg dir found=0
+  for cfg in "$HOME"/Projects/*/.hack/config.json; do
+    [[ -f "$cfg" ]] || continue
+    found=1
+    dir="$(dirname "$(dirname "$cfg")")"
+    NAME="$(jq -r '.name' "$cfg")"; TYPE="$(jq -r '.type' "$cfg")"
+    TEAM="$(jq -r '.team' "$cfg")"
+    local st; st="$(jq -r '.status // "-"' "$(dirname "$cfg")/orchestrator.json" 2>/dev/null || printf '-')"
+    printf '  %-24s %-5s %-5s %-6s %s  %s\n' "$NAME" "$TYPE" "$TEAM" \
+      "$(jq -r '.backend // "herdr"' "$cfg")" "$st" "$dir"
+  done
+  (( found == 0 )) && log "No hackstack projects in ~/Projects yet."
+  return 0
+}
+
+cmd_doctor() {
+  local missing=0
+  check() {
+    local label="$1"; shift
+    if "$@" >/dev/null 2>&1; then
+      printf '  %s✓%s %s\n' "$C_GREEN" "$C_RESET" "$label"
+    else
+      printf '  %s✗%s %s\n' "$C_RED" "$C_RESET" "$label"
+      missing=1
+    fi
+  }
+  info "hack doctor"
+  log "Core:"
+  check "bash" bash -c 'exit 0'
+  check "git" git --version
+  check "jq" jq --version
+  check "python3" python3 --version
+  check "node" node --version
+  log "Orchestration:"
+  check "herdr binary" herdr --version
+  if in_herdr; then
+    printf '  %s✓%s inside herdr (HERDR_ENV=1) — backend ' "$C_GREEN" "$C_RESET"
+    ok "herdr"
+  else
+    printf '  %s·%s not inside herdr — backend ' "$C_YELLOW" "$C_RESET"
+    info "cli (headless)"
+  fi
+  log "Agent CLIs:"
+  local k
+  for k in claude codex opencode gemini; do
+    check "$k" bash -c "command -v $k"
+  done
+  log "Notifications:"
+  check "herdr notification" bash -c 'command -v herdr'
+  log ""
+  log "Process control:"
+  check "flock (locking)" bash -c 'command -v flock'
+  check "setsid (process groups)" bash -c 'command -v setsid'
+  log ""
+  log "auto picks: backend=$(resolve_backend auto)  kind=$(resolve_agent_kind auto)"
+  log "agent permission mode: $(agent_mode_label)"
+  if (( missing == 1 )); then
+    warn "Some optional tools are missing; herdr or at least one agent CLI is needed to run a team."
+  fi
+  return 0
+}
+
+# ---------------------------------------------------------------------------
+# Dispatch
+# ---------------------------------------------------------------------------
+
+main() {
+  local cmd="${1:-help}"
+  [[ $# -gt 0 ]] && shift
+  case "$cmd" in
+    start) refuse_if_agent start; cmd_start "$@" ;;
+    new) refuse_if_agent new; cmd_new "$@" ;;
+    init) refuse_if_agent init; cmd_init "$@" ;;
+    team) refuse_if_agent team; cmd_team "$@" ;;
+    status|st) cmd_status "$@" ;;
+    board|tasks) cmd_board "$@" ;;
+    plan) cmd_plan "$@" ;;
+    stack) cmd_stack "$@" ;;
+    pitch) cmd_pitch "$@" ;;
+    demo) cmd_demo "$@" ;;
+    task) cmd_task "$@" ;;
+    ask) refuse_if_agent ask; cmd_ask "$@" ;;
+    read) cmd_read "$@" ;;
+    note) cmd_note "$@" ;;
+    run) cmd_run "$@" ;;
+    focus) cmd_focus "$@" ;;
+    down|stop-team) refuse_if_agent down; cmd_down "$@" ;;
+    commit) cmd_commit "$@" ;;
+    report) cmd_report "$@" ;;
+    checkpoint|cp) cmd_checkpoint "$@" ;;
+    role) cmd_role "$@" ;;
+    next|cycle) refuse_if_agent next; cmd_next "$@" ;;
+    auto) refuse_if_agent auto; cmd_auto "$@" ;;
+    stop) refuse_if_agent stop; cmd_stop "$@" ;;
+    list|ls) cmd_list "$@" ;;
+    doctor) cmd_doctor "$@" ;;
+    version|-V|--version) log "hackstack $HACK_VERSION" ;;
+    help|-h|--help) usage ;;
+    *) die "Unknown command '$cmd'. Run 'hack help'." ;;
+  esac
+}
+
+main "$@"
